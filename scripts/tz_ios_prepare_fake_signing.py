@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Create TZ-specific, self-signed fake profiles for reproducible device builds.
 
-This does not create or emulate Apple authorization. It rewrites the public
-Telegram-iOS verification profiles to the TZ bundle namespace, removes every
-restricted entitlement, and signs the CMS envelope with the upstream public
-self-signed certificate already imported into ``temp.keychain``.
+Build-only fixtures use the pinned upstream self-signed certificate imported
+into temp.keychain. They grant no Apple authorization and must be replaced
+by real provisioning profiles when signing the app for distribution.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import plistlib
 import shutil
 import subprocess
@@ -77,11 +77,23 @@ def sanitized_entitlements(suffix: str) -> dict:
     return entitlements
 
 
-def rewrite_profile(source: Path, destination: Path, suffix: str) -> None:
-    profile = decode_profile(source)
-    expiration = profile.get("ExpirationDate")
-    if not isinstance(expiration, dt.datetime) or expiration <= dt.datetime.now():
-        raise SystemExit(f"source fake profile is expired: {source.name}")
+def make_profile(certificate: bytes, suffix: str, now: dt.datetime) -> dict:
+    digest = "eccdeb43dd50f4abdadf0dc6204c314298c16005567fcbf5d0a20a5761a93ba4"
+    if hashlib.sha256(certificate).hexdigest() != digest:
+        raise SystemExit("unexpected build-only certificate")
+    valid_until = dt.datetime(2030, 10, 29, 17, 33, 19)
+    if not dt.datetime(2020, 10, 29, 17, 33, 19) <= now < valid_until:
+        raise SystemExit("build-only certificate is outside its validity period")
+    expiration = min(now + dt.timedelta(days=14), valid_until)
+    profile = {
+        "CreationDate": now,
+        "ExpirationDate": expiration,
+        "TimeToLive": (expiration - now).days,
+        "Version": 1,
+        "IsXcodeManaged": False,
+        "Platform": ["iOS", "xrOS", "visionOS"],
+        "DeveloperCertificates": [certificate],
+    }
 
     bundle_id = TZ_BUNDLE_ID + suffix
     profile["AppIDName"] = f"TZ fake profile {bundle_id}"
@@ -91,7 +103,11 @@ def rewrite_profile(source: Path, destination: Path, suffix: str) -> None:
     profile["TeamIdentifier"] = [FAKE_TEAM_ID]
     profile["TeamName"] = "TZ SELF-SIGNED - NOT APPLE AUTHORIZED"
     profile["UUID"] = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"tz-fake-profile:{bundle_id}"))
-    profile.pop("DER-Encoded-Profile", None)
+    return profile
+
+
+def write_profile(certificate: bytes, destination: Path, suffix: str, now: dt.datetime) -> None:
+    profile = make_profile(certificate, suffix, now)
 
     unsigned_data = plistlib.dumps(profile, fmt=plistlib.FMT_XML, sort_keys=False)
     with tempfile.NamedTemporaryFile(suffix=".plist") as unsigned:
@@ -112,6 +128,8 @@ def rewrite_profile(source: Path, destination: Path, suffix: str) -> None:
         ])
 
     rewritten = decode_profile(destination)
+    if rewritten != profile:
+        raise SystemExit(f"build-only profile round trip failed for {destination.name}")
     entitlements = rewritten.get("Entitlements", {})
     if entitlements != sanitized_entitlements(suffix):
         raise SystemExit(f"rewritten entitlements mismatch for {destination.name}")
@@ -135,11 +153,10 @@ def main() -> int:
     (output / "profiles").mkdir(parents=True)
     shutil.copytree(source / "certs", output / "certs")
 
+    certificate = (source / "certs" / "Public.cer").read_bytes()
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
     for filename, suffix in PROFILE_SUFFIXES.items():
-        input_profile = source / "profiles" / filename
-        if not input_profile.is_file():
-            raise SystemExit(f"missing source profile: {filename}")
-        rewrite_profile(input_profile, output / "profiles" / filename, suffix)
+        write_profile(certificate, output / "profiles" / filename, suffix, now)
 
     print(
         "prepared 9 TZ-specific self-signed fake profiles; "
